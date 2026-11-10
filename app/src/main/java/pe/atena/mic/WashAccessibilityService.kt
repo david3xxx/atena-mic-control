@@ -26,15 +26,13 @@ class WashAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val CHATGPT = "com.openai.chatgpt"
-        private const val MAX_RECONNECT = 2
-
         private var current =
             WeakReference<WashAccessibilityService>(null)
 
         fun requestOpenSdAndVoice(): Boolean {
             val service = current.get() ?: return false
             service.handler.post {
-                service.beginNavigation(false)
+                service.beginNavigation()
             }
             return true
         }
@@ -53,10 +51,7 @@ class WashAccessibilityService : AccessibilityService() {
     }
 
     private var navigating = false
-    private var recovering = false
-    private var recoveryPending = false
     private var step = Step.FIND_SD
-
     private var started = 0L
     private var navigationId = 0
     private var sidebarAttempted = false
@@ -65,17 +60,11 @@ class WashAccessibilityService : AccessibilityService() {
     private var lastVoiceObservationAt = 0L
 
     private var chatWasOnScreen = false
-    private var chatSeenDuringPause = false
     private var sawActiveVoice = false
-    private var voiceConfirmed = false
-
     private var voiceButtonPressedAt = 0L
+    private var chatSeenDuringPause = false
     private var screenAbsentChecks = 0
     private var readyToSpeakChecks = 0
-
-    private var reconnectAttempts = 0
-    private var lastReconnectAt = 0L
-    private var recoveryId: String? = null
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -118,43 +107,23 @@ class WashAccessibilityService : AccessibilityService() {
             getSharedPreferences("atena", MODE_PRIVATE)
                 .getBoolean("auto_rearm", true)
         ) {
-            if (voiceConfirmed) {
-                requestRecovery("ChatGPT dejó de estar visible")
-            } else {
-                WashListenerService.rearmAfterChatLeft()
-            }
+            WashListenerService.rearmAfterChatLeft()
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-
         current = WeakReference(this)
-        initializeSpeech()
 
-        report("Accesibilidad de JARVIS preparada.")
+        initializeSpeech()
+        report(
+            "Accesibilidad lista: JARVIS puede buscar SD y Voz."
+        )
 
         if (WashListenerService.isWaitingForChat()) {
             handler.removeCallbacks(pauseMonitor)
             handler.postDelayed(pauseMonitor, 1500L)
         }
-    }
-
-    private fun report(message: String) {
-        getSharedPreferences("atena", MODE_PRIVATE)
-            .edit()
-            .putString("last_status", "• $message")
-            .apply()
-
-        sendBroadcast(
-            Intent(WashListenerService.ACTION_STATUS).apply {
-                setPackage(packageName)
-                putExtra(
-                    WashListenerService.EXTRA_MESSAGE,
-                    message
-                )
-            }
-        )
     }
 
     private fun initializeSpeech() {
@@ -169,7 +138,9 @@ class WashAccessibilityService : AccessibilityService() {
 
                 if (result != TextToSpeech.SUCCESS) {
                     ttsFailed = true
-                    report("No se pudo iniciar la voz de JARVIS.")
+                    report(
+                        "No se pudo iniciar la voz de JARVIS."
+                    )
                     return@post
                 }
 
@@ -180,7 +151,8 @@ class WashAccessibilityService : AccessibilityService() {
                     language == TextToSpeech.LANG_MISSING_DATA ||
                     language == TextToSpeech.LANG_NOT_SUPPORTED
                 ) {
-                    language = engine.setLanguage(Locale("es"))
+                    language =
+                        engine.setLanguage(Locale("es"))
                 }
 
                 if (
@@ -188,7 +160,9 @@ class WashAccessibilityService : AccessibilityService() {
                     language == TextToSpeech.LANG_NOT_SUPPORTED
                 ) {
                     ttsFailed = true
-                    report("No hay voz española instalada.")
+                    report(
+                        "Instala una voz en español."
+                    )
                     return@post
                 }
 
@@ -205,6 +179,7 @@ class WashAccessibilityService : AccessibilityService() {
 
                 engine.setOnUtteranceProgressListener(
                     object : UtteranceProgressListener() {
+
                         override fun onStart(
                             utteranceId: String?
                         ) {}
@@ -224,7 +199,16 @@ class WashAccessibilityService : AccessibilityService() {
                             utteranceId: String?
                         ) {
                             handler.post {
-                                handleSpeechError(utteranceId)
+                                if (
+                                    navigating &&
+                                    utteranceId?.startsWith(
+                                        "jarvis_${navigationId}_"
+                                    ) == true
+                                ) {
+                                    finish(
+                                        "Error TTS. No se pulsó Voz."
+                                    )
+                                }
                             }
                         }
                     }
@@ -235,157 +219,49 @@ class WashAccessibilityService : AccessibilityService() {
                 if (navigating) {
                     schedule(80L)
                 }
-
-                if (recoveryPending && recoveryId == null) {
-                    announceRecovery()
-                }
             }
         }
     }
 
-    private fun handleSpeechError(id: String?) {
-        if (id == null) return
-
-        if (id == recoveryId) {
-            abortRecovery(
-                "No se pudo generar la alerta de reconexión."
-            )
-            return
-        }
-
-        if (
-            navigating &&
-            id.startsWith("jarvis_${navigationId}_")
-        ) {
-            finish("Error TTS. No se pulsó Voz.")
-        }
-    }
-
-    private fun synthesize(
-        text: String,
-        id: String
-    ): Boolean {
-        if (!ttsReady || ttsFailed) return false
-
-        val file = File(cacheDir, "$id.wav")
-
-        return tts?.synthesizeToFile(
-            text,
-            Bundle(),
-            file,
-            id
-        ) == TextToSpeech.SUCCESS
-    }
-
-    private fun speakNumber(
+    private fun speak(
         number: Int,
         id: String
     ): Boolean {
+        if (!ttsReady) return false
+
         val word = when (number) {
             1 -> "Uno"
             2 -> "Dos"
             else -> "Tres"
         }
 
-        return synthesize(word, id)
-    }
+        val file =
+            File(cacheDir, "$id.wav")
 
-    private fun announceRecovery() {
-        if (!recoveryPending) return
-
-        if (!ttsReady) {
-            if (ttsFailed) {
-                abortRecovery("No hay voz TTS disponible.")
-            } else if (tts == null) {
-                initializeSpeech()
-            }
-            return
-        }
-
-        if (recoveryId != null) return
-
-        val id =
-            "jarvis_recovery_${SystemClock.elapsedRealtime()}"
-
-        recoveryId = id
-
-        if (!synthesize("Señor, un momento", id)) {
-            abortRecovery(
-                "No se pudo generar el aviso de reconexión."
-            )
-        }
-    }
-
-    private fun requestRecovery(reason: String) {
-        if (
-            navigating ||
-            recoveryPending ||
-            !WashListenerService.isWaitingForChat()
-        ) return
-
-        val now = SystemClock.elapsedRealtime()
-
-        if (now - lastReconnectAt < 10000L) {
-            return
-        }
-
-        if (reconnectAttempts >= MAX_RECONNECT) {
-            report(
-                "Reconexión automática detenida tras dos intentos."
-            )
-            WashListenerService.rearmAfterChatLeft()
-            return
-        }
-
-        reconnectAttempts++
-        lastReconnectAt = now
-
-        recoveryPending = true
-        recovering = false
-        recoveryId = null
-
-        handler.removeCallbacks(rearm)
-
-        report(
-            "$reason. Intento de reconexión " +
-                "$reconnectAttempts de $MAX_RECONNECT."
-        )
-
-        announceRecovery()
-    }
-
-    private fun abortRecovery(message: String) {
-        recoveryPending = false
-        recovering = false
-        recoveryId = null
-
-        releasePlayer()
-        speechQueue.clear()
-        report(message)
-
-        if (WashListenerService.isWaitingForChat()) {
-            WashListenerService.rearmAfterChatLeft()
-        }
+        return tts?.synthesizeToFile(
+            word,
+            Bundle(),
+            file,
+            id
+        ) == TextToSpeech.SUCCESS
     }
 
     private fun onAudioPrepared(id: String) {
-        val isRecovery = id == recoveryId
-        val isNavigation =
-            navigating &&
-            id.startsWith("jarvis_${navigationId}_")
+        if (
+            !navigating ||
+            !id.startsWith("jarvis_${navigationId}_")
+        ) return
 
-        if (!isRecovery && !isNavigation) {
-            return
-        }
+        val file =
+            File(cacheDir, "$id.wav")
 
-        val file = File(cacheDir, "$id.wav")
-
-        if (!file.exists() || file.length() == 0L) {
-            if (isRecovery) {
-                abortRecovery("La alerta de voz está vacía.")
-            } else {
-                finish("No se generó el aviso de voz.")
-            }
+        if (
+            !file.exists() ||
+            file.length() == 0L
+        ) {
+            finish(
+                "No se generó el aviso de voz."
+            )
             return
         }
 
@@ -395,17 +271,18 @@ class WashAccessibilityService : AccessibilityService() {
 
     private fun bluetoothOutput(): AudioDeviceInfo? {
         return try {
-            val devices = audioManager.getDevices(
-                AudioManager.GET_DEVICES_OUTPUTS
-            )
+            val devices =
+                audioManager.getDevices(
+                    AudioManager.GET_DEVICES_OUTPUTS
+                )
 
-            val preferredTypes = listOf(
+            val types = listOf(
                 AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
                 AudioDeviceInfo.TYPE_BLE_HEADSET,
                 AudioDeviceInfo.TYPE_BLUETOOTH_SCO
             )
 
-            preferredTypes.firstNotNullOfOrNull { type ->
+            types.firstNotNullOfOrNull { type ->
                 devices.firstOrNull {
                     it.type == type
                 }
@@ -419,50 +296,56 @@ class WashAccessibilityService : AccessibilityService() {
         if (
             player != null ||
             speechQueue.isEmpty() ||
-            (!navigating && !recoveryPending)
+            !navigating
         ) return
 
-        val (id, file) = speechQueue.removeFirst()
-        val output = bluetoothOutput()
+        val (id, file) =
+            speechQueue.removeFirst()
 
+        val output = bluetoothOutput()
         val mp = MediaPlayer()
+
         player = mp
 
         try {
             mp.setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setUsage(
+                        AudioAttributes.USAGE_MEDIA
+                    )
                     .setContentType(
                         AudioAttributes.CONTENT_TYPE_SPEECH
                     )
                     .build()
             )
 
-            mp.setDataSource(file.absolutePath)
+            mp.setDataSource(
+                file.absolutePath
+            )
 
             if (
                 output != null &&
                 !mp.setPreferredDevice(output)
             ) {
                 releasePlayer()
-                handlePlaybackFailure(
-                    id,
-                    "Android rechazó la salida Bluetooth."
+                finish(
+                    "Android rechazó Bluetooth. " +
+                        "No se pulsó Voz."
                 )
                 return
             }
 
             mp.setOnErrorListener { _, _, _ ->
                 releasePlayer()
-                handlePlaybackFailure(
-                    id,
-                    "Error reproduciendo aviso de voz."
+                finish(
+                    "No se pudo reproducir el aviso."
                 )
                 true
             }
 
             mp.setOnCompletionListener {
-                val routed = mp.routedDevice
+                val routed =
+                    mp.routedDevice
 
                 val validRoute =
                     output == null ||
@@ -475,27 +358,15 @@ class WashAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {}
 
                 if (!validRoute) {
-                    handlePlaybackFailure(
-                        id,
+                    finish(
                         "No se confirmó la salida Bluetooth."
                     )
-                    return@setOnCompletionListener
-                }
-
-                when {
-                    id == recoveryId -> {
-                        recoveryId = null
-                        recoveryPending = false
-                        beginNavigation(true)
-                    }
-
-                    id == threeUtteranceId -> {
+                } else {
+                    if (id == threeUtteranceId) {
                         completeThree(id)
                     }
 
-                    else -> {
-                        playNextSpeech()
-                    }
+                    playNextSpeech()
                 }
             }
 
@@ -504,24 +375,12 @@ class WashAccessibilityService : AccessibilityService() {
             }
 
             mp.prepareAsync()
+
         } catch (ex: Exception) {
             releasePlayer()
-
-            handlePlaybackFailure(
-                id,
-                "Error de audio: ${ex.message}"
+            finish(
+                "Error reproduciendo aviso: ${ex.message}"
             )
-        }
-    }
-
-    private fun handlePlaybackFailure(
-        id: String,
-        message: String
-    ) {
-        if (id == recoveryId) {
-            abortRecovery(message)
-        } else {
-            finish(message)
         }
     }
 
@@ -558,13 +417,15 @@ class WashAccessibilityService : AccessibilityService() {
 
         if (voice == null) {
             finish(
-                "Terminó Tres, pero no se encontró Voz."
+                "Terminó Tres, pero desapareció Voz."
             )
             return
         }
 
         if (!clickNodeOrParent(voice)) {
-            finish("No se pudo pulsar Voz.")
+            finish(
+                "No se pudo pulsar Voz."
+            )
             return
         }
 
@@ -574,29 +435,46 @@ class WashAccessibilityService : AccessibilityService() {
         chatSeenDuringPause = true
 
         finish(
-            "JARVIS terminó Tres y pulsó Voz.",
+            "JARVIS dijo Tres y pulsó Voz en SD.",
             keepMicReleased = true
         )
     }
 
-    private fun beginNavigation(
-        isRecovery: Boolean = false
-    ) {
-        if (!isRecovery) {
-            reconnectAttempts = 0
-        }
+    private fun report(message: String) {
+        getSharedPreferences(
+            "atena",
+            MODE_PRIVATE
+        ).edit()
+            .putString(
+                "last_status",
+                "• $message"
+            )
+            .apply()
 
-        recovering = isRecovery
-        recoveryPending = false
-        recoveryId = null
-        voiceConfirmed = false
+        sendBroadcast(
+            Intent(
+                WashListenerService.ACTION_STATUS
+            ).apply {
+                setPackage(packageName)
+                putExtra(
+                    WashListenerService.EXTRA_MESSAGE,
+                    message
+                )
+            }
+        )
+    }
 
+    private fun beginNavigation() {
         handler.removeCallbacks(scan)
         handler.removeCallbacks(pauseMonitor)
-        handler.postDelayed(pauseMonitor, 2500L)
+        handler.postDelayed(
+            pauseMonitor,
+            2500L
+        )
 
         navigationId++
-        started = SystemClock.elapsedRealtime()
+        started =
+            SystemClock.elapsedRealtime()
 
         navigating = true
         step = Step.FIND_SD
@@ -605,7 +483,6 @@ class WashAccessibilityService : AccessibilityService() {
         sidebarOpenedAt = 0L
         sawActiveVoice = false
         voiceButtonPressedAt = 0L
-
         chatSeenDuringPause = false
         screenAbsentChecks = 0
         readyToSpeakChecks = 0
@@ -626,14 +503,20 @@ class WashAccessibilityService : AccessibilityService() {
         val root = chatRoot()
 
         if (root == null) {
-            report("Abriendo ChatGPT para buscar SD.")
+            report(
+                "JARVIS: abriendo ChatGPT para buscar SD."
+            )
 
             if (!ChatOpener.open(this)) {
-                finish("No se pudo abrir ChatGPT.")
+                finish(
+                    "No se pudo abrir ChatGPT."
+                )
                 return
             }
         } else {
-            report("ChatGPT abierto. Buscando SD.")
+            report(
+                "ChatGPT abierto. Buscando SD."
+            )
         }
 
         schedule(550L)
@@ -670,7 +553,8 @@ class WashAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow
 
         if (
-            root?.packageName?.toString() == CHATGPT
+            root != null &&
+            root.packageName?.toString() == CHATGPT
         ) {
             return root
         }
@@ -683,32 +567,27 @@ class WashAccessibilityService : AccessibilityService() {
     }
 
     private fun inspectPausedSession() {
-        if (navigating || recoveryPending) return
+        if (navigating) return
 
         val root = chatRoot()
 
         if (root == null) {
             readyToSpeakChecks = 0
-            screenAbsentChecks++
 
-            val shouldRearm =
+            if (
                 WashRearmRules.shouldRearmAfterExit(
                     chatSeenDuringPause,
-                    screenAbsentChecks
+                    ++screenAbsentChecks
+                )
+            ) {
+                report(
+                    "ChatGPT salió de pantalla. " +
+                        "JARVIS vuelve a escuchar."
                 )
 
-            if (shouldRearm) {
                 screenAbsentChecks = 0
 
-                if (voiceConfirmed) {
-                    requestRecovery("ChatGPT se cerró")
-                } else {
-                    report(
-                        "ChatGPT salió de pantalla. " +
-                            "JARVIS vuelve a escuchar."
-                    )
-                    WashListenerService.rearmAfterChatLeft()
-                }
+                WashListenerService.rearmAfterChatLeft()
             }
             return
         }
@@ -721,12 +600,12 @@ class WashAccessibilityService : AccessibilityService() {
         } != null
 
         if (inVoice) {
-            voiceConfirmed = true
             sawActiveVoice = true
 
             if (voiceButtonPressedAt == 0L) {
                 voiceButtonPressedAt =
-                    SystemClock.elapsedRealtime() - 5500L
+                    SystemClock.elapsedRealtime() -
+                        5500L
             }
 
             readyToSpeakChecks = 0
@@ -743,7 +622,8 @@ class WashAccessibilityService : AccessibilityService() {
             findNode(root) {
                 SdUiRules.isChatComposer(it) ||
                     SdUiRules.isStartVoiceButton(it)
-            } != null || findEditableNode(root)
+            } != null ||
+                findEditableNode(root)
 
         if (composerVisible) {
             readyToSpeakChecks++
@@ -752,27 +632,22 @@ class WashAccessibilityService : AccessibilityService() {
                 SystemClock.elapsedRealtime() -
                     voiceButtonPressedAt
 
-            val safe =
+            if (
                 WashRearmRules.isSafeToRearm(
                     elapsed,
                     inVoice,
                     composerVisible,
                     readyToSpeakChecks
                 )
-
-            if (safe) {
+            ) {
                 readyToSpeakChecks = 0
 
-                if (voiceConfirmed) {
-                    requestRecovery(
-                        "Terminó la conversación de Voz"
-                    )
-                } else {
-                    report(
-                        "Volvió el chat. Reanudando JARVIS."
-                    )
-                    WashListenerService.rearmAfterChatLeft()
-                }
+                report(
+                    "Volvió el cuadro de chat. " +
+                        "Reanudando JARVIS."
+                )
+
+                WashListenerService.rearmAfterChatLeft()
             }
         } else {
             readyToSpeakChecks = 0
@@ -782,21 +657,27 @@ class WashAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(
         event: AccessibilityEvent?
     ) {
-        val type = event?.eventType ?: return
+        val type =
+            event?.eventType ?: return
 
         if (
-            type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-            type != AccessibilityEvent.TYPE_VIEW_SCROLLED
+            type !=
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type !=
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            type !=
+                AccessibilityEvent.TYPE_VIEW_SCROLLED
         ) return
 
-        val pkg = event.packageName
-            ?.toString().orEmpty()
+        val pkg =
+            event.packageName?.toString().orEmpty()
 
         if (pkg == CHATGPT) {
             chatWasOnScreen = true
 
-            if (WashListenerService.isWaitingForChat()) {
+            if (
+                WashListenerService.isWaitingForChat()
+            ) {
                 chatSeenDuringPause = true
             }
 
@@ -812,13 +693,23 @@ class WashAccessibilityService : AccessibilityService() {
             } else {
                 observeVoiceEnd()
             }
+
         } else if (
             pkg != packageName &&
             pkg != "com.android.systemui" &&
             pkg.isNotBlank() &&
-            !pkg.contains("inputmethod", true) &&
-            !pkg.contains("honeyboard", true) &&
-            !pkg.contains("keyboard", true)
+            !pkg.contains(
+                "inputmethod",
+                ignoreCase = true
+            ) &&
+            !pkg.contains(
+                "honeyboard",
+                ignoreCase = true
+            ) &&
+            !pkg.contains(
+                "keyboard",
+                ignoreCase = true
+            )
         ) {
             if (
                 chatWasOnScreen &&
@@ -833,7 +724,8 @@ class WashAccessibilityService : AccessibilityService() {
     }
 
     private fun observeVoiceEnd() {
-        val now = SystemClock.elapsedRealtime()
+        val now =
+            SystemClock.elapsedRealtime()
 
         if (
             now - lastVoiceObservationAt < 1000L
@@ -843,37 +735,45 @@ class WashAccessibilityService : AccessibilityService() {
 
         val root = chatRoot() ?: return
 
-        val activeVoice = findNode(root) {
+        val active = findNode(root) {
             SdUiRules.isActiveVoiceIndicator(it)
         } != null
 
-        if (activeVoice) {
-            voiceConfirmed = true
+        if (active) {
             sawActiveVoice = true
 
             if (voiceButtonPressedAt == 0L) {
-                voiceButtonPressedAt = now - 5500L
+                voiceButtonPressedAt =
+                    SystemClock.elapsedRealtime() -
+                        5500L
             }
 
             readyToSpeakChecks = 0
+
         } else if (
             sawActiveVoice &&
             WashListenerService.isWaitingForChat()
         ) {
             handler.removeCallbacks(pauseMonitor)
-            handler.postDelayed(pauseMonitor, 850L)
+            handler.postDelayed(
+                pauseMonitor,
+                850L
+            )
         }
     }
 
     private fun scanWindow() {
         if (!navigating) return
 
-        lastScanAt = SystemClock.elapsedRealtime()
+        lastScanAt =
+            SystemClock.elapsedRealtime()
 
         if (
             lastScanAt - started > 20000L
         ) {
-            finish("Tiempo agotado buscando SD y Voz.")
+            finish(
+                "Tiempo agotado: no se confirmó SD y Voz."
+            )
             return
         }
 
@@ -887,7 +787,7 @@ class WashAccessibilityService : AccessibilityService() {
         if (!ttsReady) {
             if (ttsFailed) {
                 finish(
-                    "No hay voz TTS. Voz no se pulsó."
+                    "No hay voz TTS disponible."
                 )
             } else {
                 schedule(250L)
@@ -895,16 +795,19 @@ class WashAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (!recovering && !saidOne) {
+        if (!saidOne) {
             if (
-                !speakNumber(
+                !speak(
                     1,
                     "jarvis_${navigationId}_1"
                 )
             ) {
-                finish("No se pudo generar Uno.")
+                finish(
+                    "No se pudo pronunciar Uno."
+                )
                 return
             }
+
             saidOne = true
         }
 
@@ -914,15 +817,16 @@ class WashAccessibilityService : AccessibilityService() {
             } != null
         ) {
             sawActiveVoice = true
-            voiceConfirmed = true
 
             voiceButtonPressedAt =
-                SystemClock.elapsedRealtime() - 5500L
+                SystemClock.elapsedRealtime() -
+                    5500L
 
             chatSeenDuringPause = true
 
             finish(
-                "ChatGPT ya está en Voz.",
+                "ChatGPT ya tiene una sesión " +
+                    "de Voz activa.",
                 keepMicReleased = true
             )
             return
@@ -935,7 +839,9 @@ class WashAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun findSd(root: AccessibilityNodeInfo) {
+    private fun findSd(
+        root: AccessibilityNodeInfo
+    ) {
         val sd = findNode(root) {
             SdUiRules.isSdTitle(it)
         }
@@ -945,7 +851,12 @@ class WashAccessibilityService : AccessibilityService() {
             clickNodeOrParent(sd)
         ) {
             step = Step.START_VOICE
-            report("Chat SD seleccionado.")
+
+            report(
+                "Chat SD seleccionado. " +
+                    "Verificando botón de Voz."
+            )
+
             schedule(900L)
             return
         }
@@ -966,6 +877,7 @@ class WashAccessibilityService : AccessibilityService() {
                 report(
                     "Abriendo historial para buscar SD."
                 )
+
                 schedule(850L)
                 return
             }
@@ -979,7 +891,9 @@ class WashAccessibilityService : AccessibilityService() {
             SystemClock.elapsedRealtime() -
                 sidebarOpenedAt > 6000L
         ) {
-            finish("No se encontró el chat SD.")
+            finish(
+                "No pude localizar el chat SD."
+            )
         } else {
             schedule(650L)
         }
@@ -993,35 +907,19 @@ class WashAccessibilityService : AccessibilityService() {
         }
 
         if (voiceButton != null) {
-            if (recovering) {
-                if (!clickNodeOrParent(voiceButton)) {
-                    finish("No se pudo reactivar Voz.")
-                    return
-                }
-
-                recovering = false
-                voiceButtonPressedAt =
-                    SystemClock.elapsedRealtime()
-
-                chatSeenDuringPause = true
-
-                finish(
-                    "Voz reactivada en SD.",
-                    keepMicReleased = true
-                )
-                return
-            }
-
             if (!saidTwo) {
                 if (
-                    !speakNumber(
+                    !speak(
                         2,
                         "jarvis_${navigationId}_2"
                     )
                 ) {
-                    finish("No se pudo generar Dos.")
+                    finish(
+                        "No se pudo pronunciar Dos."
+                    )
                     return
                 }
+
                 saidTwo = true
             }
 
@@ -1029,16 +927,20 @@ class WashAccessibilityService : AccessibilityService() {
                 voiceAttemptInProgress = true
                 step = Step.WAIT_THREE
 
-                val id = "jarvis_${navigationId}_3"
+                val id =
+                    "jarvis_${navigationId}_3"
+
                 threeUtteranceId = id
 
-                if (!speakNumber(3, id)) {
-                    finish("No se pudo generar Tres.")
+                if (!speak(3, id)) {
+                    finish(
+                        "No se pudo pronunciar Tres."
+                    )
                     return
                 }
 
                 report(
-                    "Esperando Tres antes de activar Voz."
+                    "Pronunciando Tres antes de activar Voz."
                 )
             }
             return
@@ -1049,7 +951,8 @@ class WashAccessibilityService : AccessibilityService() {
                 started > 15000L
         ) {
             finish(
-                "SD abierto, pero no se encontró Voz."
+                "Entré en SD, pero no encontré " +
+                    "el botón de Voz."
             )
         } else {
             schedule(600L)
@@ -1059,7 +962,9 @@ class WashAccessibilityService : AccessibilityService() {
     private fun findEditableNode(
         root: AccessibilityNodeInfo
     ): Boolean {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        val queue =
+            ArrayDeque<AccessibilityNodeInfo>()
+
         queue.add(root)
 
         var count = 0
@@ -1068,16 +973,21 @@ class WashAccessibilityService : AccessibilityService() {
             queue.isNotEmpty() &&
             count++ < 450
         ) {
-            val node = queue.removeFirst()
+            val node =
+                queue.removeFirst()
 
             if (
                 node.isVisibleToUser &&
                 node.isEditable &&
                 node.isEnabled
-            ) return true
+            ) {
+                return true
+            }
 
             for (i in 0 until node.childCount) {
-                node.getChild(i)?.let(queue::addLast)
+                node.getChild(i)?.let(
+                    queue::addLast
+                )
             }
         }
 
@@ -1088,7 +998,9 @@ class WashAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo,
         rule: (CharSequence?) -> Boolean
     ): AccessibilityNodeInfo? {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        val queue =
+            ArrayDeque<AccessibilityNodeInfo>()
+
         queue.add(root)
 
         var count = 0
@@ -1097,7 +1009,8 @@ class WashAccessibilityService : AccessibilityService() {
             queue.isNotEmpty() &&
             count++ < 450
         ) {
-            val node = queue.removeFirst()
+            val node =
+                queue.removeFirst()
 
             if (
                 node.isVisibleToUser &&
@@ -1105,10 +1018,14 @@ class WashAccessibilityService : AccessibilityService() {
                     rule(node.text) ||
                     rule(node.contentDescription)
                 )
-            ) return node
+            ) {
+                return node
+            }
 
             for (i in 0 until node.childCount) {
-                node.getChild(i)?.let(queue::addLast)
+                node.getChild(i)?.let(
+                    queue::addLast
+                )
             }
         }
 
@@ -1118,10 +1035,12 @@ class WashAccessibilityService : AccessibilityService() {
     private fun clickNodeOrParent(
         node: AccessibilityNodeInfo
     ): Boolean {
-        var candidate: AccessibilityNodeInfo? = node
+        var candidate:
+            AccessibilityNodeInfo? = node
 
         repeat(5) {
-            val item = candidate ?: return@repeat
+            val item =
+                candidate ?: return@repeat
 
             if (
                 item.isClickable &&
@@ -1129,12 +1048,15 @@ class WashAccessibilityService : AccessibilityService() {
                 item.performAction(
                     AccessibilityNodeInfo.ACTION_CLICK
                 )
-            ) return true
+            ) {
+                return true
+            }
 
             candidate = item.parent
         }
 
         val rect = Rect()
+
         node.getBoundsInScreen(rect)
 
         if (
@@ -1175,8 +1097,6 @@ class WashAccessibilityService : AccessibilityService() {
         handler.removeCallbacks(scan)
         handler.removeCallbacks(rearm)
         handler.removeCallbacks(pauseMonitor)
-
-        recoveryPending = false
 
         tts?.stop()
         tts?.shutdown()
