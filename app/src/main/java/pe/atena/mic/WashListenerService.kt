@@ -26,8 +26,8 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import java.lang.ref.WeakReference
 import java.util.Locale
-import kotlin.math.max
-import kotlin.math.round
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class WashListenerService : Service() {
 
@@ -49,7 +49,7 @@ class WashListenerService : Service() {
         const val MODE_LOCAL = "local"
         const val MODE_COMPATIBLE = "compatible"
 
-        private const val CHANNEL_ID = "jarvis_v16"
+        private const val CHANNEL = "jarvis_v18"
         private const val NOTIFICATION_ID = 313
 
         private var current =
@@ -65,138 +65,91 @@ class WashListenerService : Service() {
             return true
         }
 
-        fun isWaitingForChat(): Boolean =
-            current.get()?.let {
-                it.active &&
-                it.pausedForChat &&
-                !it.monitoring
-            } == true
+        // Compatibilidad con versiones anteriores.
+        fun isWaitingForChat(): Boolean = false
 
-        fun rearmAfterChatLeft() {
+        // Nunca reactivar solo porque aparezca
+        // el cuadro de escritura de ChatGPT.
+        fun rearmAfterChatLeft() = Unit
+
+        fun releaseForAtena() {
             current.get()?.let { service ->
-                service.handler.post {
-                    val enabled = service.getSharedPreferences(
-                        "atena", MODE_PRIVATE
-                    ).getBoolean("auto_rearm", true)
-
-                    if (
-                        service.active &&
-                        service.pausedForChat &&
-                        enabled
-                    ) {
-                        service.publish(
-                            "Reactivando JARVIS después de ChatGPT."
-                        )
-                        service.stopCurrentCapture()
-                        service.pausedForChat = false
-                        service.failures = 0
-                        service.mode = service.lastMode
-                        service.scheduleRestart(1200)
-                        service.notifyUser(
-                            "JARVIS reactivando escucha"
-                        )
+                if (
+                    Looper.myLooper() ==
+                    Looper.getMainLooper()
+                ) {
+                    service.stopForVoice()
+                } else {
+                    service.handler.post {
+                        service.stopForVoice()
                     }
                 }
             }
         }
     }
 
-    private lateinit var audioManager: AudioManager
-    private val handler = Handler(Looper.getMainLooper())
+    private val handler =
+        Handler(Looper.getMainLooper())
+
+    private lateinit var audio: AudioManager
 
     private var recognizer: SpeechRecognizer? = null
-    private var audioRecord: AudioRecord? = null
-    private var monitorThread: Thread? = null
+    private var record: AudioRecord? = null
+    private var meterThread: Thread? = null
     private var exitTts: TextToSpeech? = null
 
-    @Volatile
     private var active = false
-
-    @Volatile
     private var monitoring = false
-
     private var pausedForChat = false
     private var speakingExit = false
 
     private var generation = 0
-    private var failures = 0
-    private var mode = MODE_LOCAL
-    private var lastMode = MODE_LOCAL
+    private var mode = MODE_COMPATIBLE
     private var inputId = -1
-
-    private var savedAudioMode: Int? = null
-    private var routeSelected = false
-    private var lastLevelSent = 0L
-
-    private var partialCandidate = ""
-    private var partialConfirmations = 0
+    private var consecutiveErrors = 0
+    private var partialOpens = 0
+    private var lastPartialAt = 0L
 
     private val restart = Runnable {
-        if (
-            active &&
-            !pausedForChat &&
-            !monitoring &&
-            !speakingExit
-        ) {
+        if (canListen()) {
             startRecognition()
         }
     }
 
     private val watchdog = Runnable {
-        if (
-            active &&
-            !pausedForChat &&
-            !monitoring &&
-            !speakingExit
-        ) {
-            publish(
-                "El reconocedor dejó de responder. Reiniciando."
+        if (canListen()) {
+            report(
+                "Reconocedor sin respuesta; " +
+                    "recuperación controlada"
             )
-            scheduleRestart(1200)
+            nextRecognition(2500L, true)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
 
-        audioManager =
-            getSystemService(AudioManager::class.java)
-
         current = WeakReference(this)
+
+        audio = getSystemService(
+            AudioManager::class.java
+        )
 
         getSystemService(
             NotificationManager::class.java
         ).createNotificationChannel(
             NotificationChannel(
-                CHANNEL_ID,
-                "JARVIS · Voz",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                setSound(null, null)
-                enableVibration(false)
-            }
+                CHANNEL,
+                "JARVIS · Escucha",
+                NotificationManager.IMPORTANCE_LOW
+            )
         )
     }
 
-    private fun pendingService(
-        actionName: String,
-        requestCode: Int
-    ): PendingIntent =
-        PendingIntent.getForegroundService(
-            this,
-            requestCode,
-            Intent(
-                this,
-                WashListenerService::class.java
-            ).apply {
-                action = actionName
-            },
-            PendingIntent.FLAG_IMMUTABLE or
-                PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-    private fun notification(message: String): Notification {
-        val mainIntent = PendingIntent.getActivity(
+    private fun notification(
+        message: String
+    ): Notification {
+        val open = PendingIntent.getActivity(
             this,
             1,
             Intent(this, MainActivity::class.java),
@@ -204,53 +157,41 @@ class WashListenerService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val builder =
-            Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(
-                    android.R.drawable.ic_btn_speak_now
-                )
-                .setContentTitle("JARVIS")
-                .setContentText(message.take(100))
-                .setContentIntent(mainIntent)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .addAction(
-                    Notification.Action.Builder(
-                        null,
-                        "REANUDAR JARVIS",
-                        pendingService(ACTION_REARM, 2)
-                    ).build()
-                )
-                .addAction(
-                    Notification.Action.Builder(
-                        null,
-                        "DETENER",
-                        pendingService(ACTION_STOP, 4)
-                    ).build()
-                )
-
-        ChatOpener.intent(this)?.let { launch ->
-            val openChat = PendingIntent.getActivity(
+        val stop = PendingIntent.getService(
+            this,
+            2,
+            Intent(
                 this,
-                3,
-                launch,
-                PendingIntent.FLAG_IMMUTABLE or
-                    PendingIntent.FLAG_UPDATE_CURRENT
-            )
+                WashListenerService::class.java
+            ).apply {
+                action = ACTION_STOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or
+                PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
-            builder.addAction(
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(
+                android.R.drawable.ic_btn_speak_now
+            )
+            .setContentTitle("JARVIS")
+            .setContentText(message)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .addAction(
                 Notification.Action.Builder(
                     null,
-                    "ABRIR CHATGPT",
-                    openChat
+                    "DETENER",
+                    stop
                 ).build()
             )
-        }
-
-        return builder.build()
+            .build()
     }
 
-    private fun notifyUser(message: String) {
+    private fun notifyStatus(
+        message: String
+    ) {
         getSystemService(
             NotificationManager::class.java
         ).notify(
@@ -259,7 +200,7 @@ class WashListenerService : Service() {
         )
     }
 
-    private fun publish(message: String) {
+    private fun report(message: String) {
         getSharedPreferences(
             "atena",
             MODE_PRIVATE
@@ -268,31 +209,38 @@ class WashListenerService : Service() {
                 "last_status",
                 "• $message"
             )
+            .putLong(
+                "jarvis_last_status_at",
+                System.currentTimeMillis()
+            )
             .apply()
 
         sendBroadcast(
             Intent(ACTION_STATUS).apply {
                 setPackage(packageName)
-                putExtra(EXTRA_MESSAGE, message)
+                putExtra(
+                    EXTRA_MESSAGE,
+                    message
+                )
             }
         )
     }
 
-    private fun meter(level: Int, source: String) {
-        val now = SystemClock.elapsedRealtime()
-
-        if (now - lastLevelSent < 125) return
-
-        lastLevelSent = now
-
+    private fun reportLevel(
+        value: Int,
+        route: String
+    ) {
         sendBroadcast(
             Intent(ACTION_METER).apply {
                 setPackage(packageName)
                 putExtra(
                     EXTRA_LEVEL,
-                    level.coerceIn(0, 100)
+                    value.coerceIn(0, 100)
                 )
-                putExtra(EXTRA_SOURCE, source)
+                putExtra(
+                    EXTRA_SOURCE,
+                    route
+                )
             }
         )
     }
@@ -302,314 +250,304 @@ class WashListenerService : Service() {
         flags: Int,
         startId: Int
     ): Int {
-        try {
-            when (intent?.action) {
 
-                null -> {
-                    val saved = getSharedPreferences(
+        when (intent?.action) {
+
+            ACTION_STOP -> {
+                stopListening(
+                    "JARVIS detenida"
+                )
+            }
+
+            ACTION_OPEN -> {
+                openChatGPT()
+            }
+
+            ACTION_REARM, ACTION_START -> {
+
+                if (
+                    checkSelfPermission(
+                        Manifest.permission.RECORD_AUDIO
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    report(
+                        "Falta permiso del micrófono"
+                    )
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                if (
+                    WashAccessibilityService
+                        .isChatGptForeground()
+                ) {
+                    report(
+                        "JARVIS no toma el micrófono " +
+                            "mientras ChatGPT está visible"
+                    )
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                endCapture()
+
+                active = true
+                pausedForChat = false
+                speakingExit = false
+
+                monitoring =
+                    intent.action == ACTION_START &&
+                    intent.getStringExtra(
+                        EXTRA_MODE
+                    ) == MODE_MONITOR
+
+                mode = intent.getStringExtra(
+                    EXTRA_MODE
+                ) ?: getSharedPreferences(
+                    "atena",
+                    MODE_PRIVATE
+                ).getString(
+                    "wash_last_mode",
+                    MODE_COMPATIBLE
+                ) ?: MODE_COMPATIBLE
+
+                inputId = intent.getIntExtra(
+                    EXTRA_INPUT_ID,
+                    getSharedPreferences(
                         "atena",
                         MODE_PRIVATE
-                    )
-
-                    if (
-                        !saved.getBoolean(
-                            "wash_should_listen",
-                            false
-                        )
-                    ) {
-                        stopSelf()
-                        return START_NOT_STICKY
-                    }
-
-                    active = true
-                    monitoring = false
-                    pausedForChat = false
-                    speakingExit = false
-                    failures = 0
-
-                    mode = saved.getString(
-                        "wash_last_mode",
-                        MODE_COMPATIBLE
-                    ) ?: MODE_COMPATIBLE
-
-                    lastMode = mode
-
-                    inputId = saved.getInt(
+                    ).getInt(
                         "wash_input_id",
                         -1
                     )
+                )
 
+                consecutiveErrors = 0
+
+                getSharedPreferences(
+                    "atena",
+                    MODE_PRIVATE
+                ).edit()
+                    .putBoolean(
+                        "wash_should_listen",
+                        !monitoring
+                    )
+                    .putString(
+                        "wash_last_mode",
+                        mode
+                    )
+                    .putInt(
+                        "wash_input_id",
+                        inputId
+                    )
+                    .apply()
+
+                try {
                     startForeground(
                         NOTIFICATION_ID,
                         notification(
-                            "Recuperando escucha JARVIS"
+                            if (monitoring) {
+                                "Prueba de micrófono"
+                            } else {
+                                "Escuchando «Vamos»"
+                            }
                         ),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        ServiceInfo
+                            .FOREGROUND_SERVICE_TYPE_MICROPHONE
                     )
 
-                    startRecognition()
+                } catch (e: Exception) {
+                    report(
+                        "Android impidió iniciar escucha: " +
+                            "${e.message}"
+                    )
+                    active = false
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
 
-                ACTION_START -> {
-                    if (
-                        checkSelfPermission(
-                            Manifest.permission.RECORD_AUDIO
-                        ) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        publish(
-                            "Falta permiso del micrófono."
-                        )
-                        stopSelf()
-                        return START_NOT_STICKY
-                    }
+                if (monitoring) {
+                    startMeter()
+                } else {
+                    startRecognition()
+                }
+            }
 
-                    stopCurrentCapture()
+            null -> {
 
-                    pausedForChat = false
-                    monitoring = false
-                    speakingExit = false
-                    active = true
-                    failures = 0
+                val saved = getSharedPreferences(
+                    "atena",
+                    MODE_PRIVATE
+                )
 
-                    inputId = intent.getIntExtra(
-                        EXTRA_INPUT_ID,
-                        -1
-                    )
+                if (
+                    !saved.getBoolean(
+                        "wash_should_listen",
+                        false
+                    ) ||
+                    WashAccessibilityService
+                        .isChatGptForeground()
+                ) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
 
-                    mode = intent.getStringExtra(
-                        EXTRA_MODE
-                    ) ?: MODE_COMPATIBLE
+                active = true
+                monitoring = false
+                pausedForChat = false
+                speakingExit = false
 
-                    if (mode != MODE_MONITOR) {
-                        lastMode = mode
-                    }
+                mode = saved.getString(
+                    "wash_last_mode",
+                    MODE_COMPATIBLE
+                ) ?: MODE_COMPATIBLE
 
-                    getSharedPreferences(
-                        "atena",
-                        MODE_PRIVATE
-                    ).edit()
-                        .putBoolean(
-                            "wash_should_listen",
-                            mode != MODE_MONITOR
-                        )
-                        .putString(
-                            "wash_last_mode",
-                            lastMode
-                        )
-                        .putInt(
-                            "wash_input_id",
-                            inputId
-                        )
-                        .apply()
+                inputId = saved.getInt(
+                    "wash_input_id",
+                    -1
+                )
 
+                try {
                     startForeground(
                         NOTIFICATION_ID,
-                        notification("Inicializando $mode"),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        notification(
+                            "Recuperando escucha «Vamos»"
+                        ),
+                        ServiceInfo
+                            .FOREGROUND_SERVICE_TYPE_MICROPHONE
                     )
-
-                    if (mode == MODE_MONITOR) {
-                        startMicrophoneTest()
-                    } else {
-                        startRecognition()
-                    }
-                }
-
-                ACTION_REARM -> {
-                    if (!active) {
-                        publish(
-                            "Abre JARVIS para iniciar el micrófono."
-                        )
-                        stopSelf()
-                        return START_NOT_STICKY
-                    }
-
-                    stopCurrentCapture()
-                    pausedForChat = false
-                    monitoring = false
-                    failures = 0
-                    mode = lastMode
 
                     startRecognition()
-                }
 
-                ACTION_OPEN -> {
-                    openChatGPT()
-                }
-
-                ACTION_STOP -> {
-                    getSharedPreferences(
-                        "atena",
-                        MODE_PRIVATE
-                    ).edit()
-                        .putBoolean(
-                            "wash_should_listen",
-                            false
-                        )
-                        .apply()
-
-                    active = false
-                    pausedForChat = false
-                    stopCurrentCapture()
-
-                    publish("JARVIS detenida.")
-
-                    stopForeground(
-                        STOP_FOREGROUND_REMOVE
+                } catch (e: Exception) {
+                    report(
+                        "Recuperación de JARVIS " +
+                            "bloqueada: ${e.message}"
                     )
+                    active = false
                     stopSelf()
+                    return START_NOT_STICKY
                 }
             }
-        } catch (ex: Exception) {
-            active = false
-            stopCurrentCapture()
-
-            publish(
-                "No se pudo iniciar JARVIS: ${ex.message}"
-            )
-
-            stopForeground(
-                STOP_FOREGROUND_REMOVE
-            )
-            stopSelf()
         }
 
-        return START_STICKY
+        return if (active && !monitoring) {
+            START_STICKY
+        } else {
+            START_NOT_STICKY
+        }
     }
 
-    private fun selectedDevice(): AudioDeviceInfo? =
-        try {
-            audioManager.getDevices(
-                AudioManager.GET_DEVICES_INPUTS
-            ).firstOrNull {
-                it.id == inputId
-            }
-        } catch (_: SecurityException) {
-            null
+    private fun canListen(): Boolean {
+        return active &&
+            !monitoring &&
+            !pausedForChat &&
+            !speakingExit
+    }
+
+    private fun endCapture() {
+        generation++
+
+        handler.removeCallbacks(restart)
+        handler.removeCallbacks(watchdog)
+
+        recognizer?.let {
+            try {
+                it.cancel()
+            } catch (_: Exception) {}
+
+            try {
+                it.destroy()
+            } catch (_: Exception) {}
         }
 
-    private fun setBluetoothRoute(
-        target: AudioDeviceInfo?
+        recognizer = null
+
+        record?.let {
+            try {
+                it.stop()
+            } catch (_: Exception) {}
+
+            try {
+                it.release()
+            } catch (_: Exception) {}
+        }
+
+        record = null
+
+        meterThread?.interrupt()
+        meterThread = null
+    }
+
+    private fun nextRecognition(
+        delay: Long,
+        error: Boolean
     ) {
-        if (
-            target == null ||
-            target.type !in listOf(
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                AudioDeviceInfo.TYPE_BLE_HEADSET
-            )
-        ) {
-            return
+        if (error) {
+            consecutiveErrors++
         }
 
-        try {
-            if (savedAudioMode == null) {
-                savedAudioMode = audioManager.mode
-            }
+        endCapture()
 
-            audioManager.mode =
-                AudioManager.MODE_IN_COMMUNICATION
+        if (!canListen()) return
 
-            val device =
-                audioManager.availableCommunicationDevices
-                    .firstOrNull {
-                        it.type == target.type &&
-                        it.productName.toString() ==
-                            target.productName.toString()
-                    }
-                    ?: audioManager
-                        .availableCommunicationDevices
-                        .firstOrNull {
-                            it.type == target.type
-                        }
-
-            if (device != null) {
-                routeSelected =
-                    audioManager.setCommunicationDevice(device)
-
-                publish(
-                    if (routeSelected) {
-                        "Ruta Bluetooth solicitada: ${target.productName}"
-                    } else {
-                        "Android rechazó la ruta Bluetooth."
-                    }
-                )
-            }
-        } catch (ex: Exception) {
-            publish(
-                "Error de ruta Bluetooth: ${ex.message}"
-            )
-        }
-    }
-
-    private fun clearBluetoothRoute() {
-        if (routeSelected) {
-            try {
-                audioManager.clearCommunicationDevice()
-            } catch (_: Exception) {
-            }
-
-            routeSelected = false
-        }
-
-        savedAudioMode?.let {
-            try {
-                audioManager.mode = it
-            } catch (_: Exception) {
-            }
-        }
-
-        savedAudioMode = null
-    }
-
-    private fun startRecognition() {
-        if (
-            !active ||
-            pausedForChat ||
-            speakingExit
-        ) {
-            return
-        }
-
-        stopCurrentCapture()
-        monitoring = false
-        partialCandidate = ""
-        partialConfirmations = 0
-
-        if (
-            !SpeechRecognizer.isRecognitionAvailable(this)
-        ) {
-            publish(
-                "Motor de voz no disponible. Reintento automático."
-            )
-
-            notifyUser(
-                "Motor de voz no disponible"
+        if (consecutiveErrors >= 8) {
+            report(
+                "Reconocedor con errores repetidos; " +
+                    "pausa de recuperación"
             )
 
             handler.postDelayed(
                 restart,
-                30000
+                12000L
             )
+        } else {
+            handler.postDelayed(
+                restart,
+                delay
+            )
+        }
+    }
+
+    private fun startRecognition() {
+
+        if (!canListen()) return
+
+        if (
+            WashAccessibilityService
+                .isChatGptForeground()
+        ) {
+            stopForVoice()
             return
         }
 
-        val localAvailable =
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(
+        endCapture()
+        partialOpens = 0
+
+        if (
+            !SpeechRecognizer.isRecognitionAvailable(
                 this
             )
+        ) {
+            report(
+                "Servicio de reconocimiento " +
+                    "de Android no disponible"
+            )
+            nextRecognition(15000L, true)
+            return
+        }
 
         if (
             mode == MODE_LOCAL &&
-            !localAvailable
+            !SpeechRecognizer
+                .isOnDeviceRecognitionAvailable(this)
         ) {
             mode = MODE_COMPATIBLE
-
-            publish(
-                "Motor local no disponible. Usando compatible."
+            report(
+                "Motor local no disponible; " +
+                    "motor compatible"
             )
         }
-
-        setBluetoothRoute(selectedDevice())
 
         val session = generation
 
@@ -617,7 +555,9 @@ class WashListenerService : Service() {
             val engine =
                 if (mode == MODE_LOCAL) {
                     SpeechRecognizer
-                        .createOnDeviceSpeechRecognizer(this)
+                        .createOnDeviceSpeechRecognizer(
+                            this
+                        )
                 } else {
                     SpeechRecognizer
                         .createSpeechRecognizer(this)
@@ -631,204 +571,144 @@ class WashListenerService : Service() {
                     override fun onReadyForSpeech(
                         params: Bundle?
                     ) {
-                        if (!isCurrent(session)) return
-
-                        failures = 0
-
-                        publish(
-                            "ESCUCHANDO «Jarvis» · modo $mode"
-                        )
-
-                        notifyUser(
-                            "Escuchando «Jarvis»"
-                        )
-                    }
-
-                    override fun onBeginningOfSpeech() {
-                        if (!isCurrent(session)) return
-
-                        publish(
-                            "Voz detectada. Procesando comando."
-                        )
-                    }
-
-                    override fun onRmsChanged(
-                        rmsdB: Float
-                    ) {
-                        if (!isCurrent(session)) return
-
-                        meter(
-                            SoundMeter.fromRecognizerRms(
-                                rmsdB
-                            ),
-                            "Nivel del reconocimiento Android"
-                        )
-                    }
-
-                    override fun onBufferReceived(
-                        buffer: ByteArray?
-                    ) {
-                    }
-
-                    override fun onEndOfSpeech() {
-                        if (!isCurrent(session)) return
-
-                        publish(
-                            "Procesando palabra escuchada..."
-                        )
-                    }
-
-                    override fun onPartialResults(
-                        bundle: Bundle?
-                    ) {
-                        if (!isCurrent(session)) return
-
-                        val words = bundle
-                            ?.getStringArrayList(
-                                SpeechRecognizer.RESULTS_RECOGNITION
-                            ).orEmpty()
-
-                        val candidate = words.firstOrNull()
-                            ?.trim()
-                            .orEmpty()
-
-                        if (candidate.isBlank()) return
-
-                        val command =
-                            JarvisCommands.parse(
-                                listOf(candidate)
+                        if (isCurrent(session)) {
+                            notifyStatus(
+                                "Escuchando «Vamos»"
                             )
-
-                        if (
-                            command ==
-                                JarvisCommands.Command.Open
-                        ) {
-                            val normalized =
-                                candidate.lowercase(
-                                    Locale.ROOT
-                                ).trim()
-
-                            if (
-                                normalized == partialCandidate
-                            ) {
-                                partialConfirmations++
-                            } else {
-                                partialCandidate = normalized
-                                partialConfirmations = 1
-                            }
-
-                            if (partialConfirmations >= 2) {
-                                activateJarvis(session)
-                            }
-                        } else {
-                            partialCandidate = ""
-                            partialConfirmations = 0
                         }
                     }
 
-                    override fun onResults(
-                        bundle: Bundle?
+                    override fun onBeginningOfSpeech() = Unit
+
+                    override fun onRmsChanged(
+                        rmsdB: Float
+                    ) = Unit
+
+                    override fun onBufferReceived(
+                        buffer: ByteArray?
+                    ) = Unit
+
+                    override fun onEndOfSpeech() = Unit
+
+                    override fun onPartialResults(
+                        partialResults: Bundle?
                     ) {
                         if (!isCurrent(session)) return
 
-                        val words = bundle
+                        val words = partialResults
                             ?.getStringArrayList(
-                                SpeechRecognizer.RESULTS_RECOGNITION
+                                SpeechRecognizer
+                                    .RESULTS_RECOGNITION
                             ).orEmpty()
 
                         val command =
                             JarvisCommands.parse(words)
 
-                        when (command) {
-                            is JarvisCommands.Command.Volume -> {
-                                adjustVolume(command)
-                                failures = 0
-                                scheduleRestart(900)
+                        if (
+                            command ==
+                            JarvisCommands.Command.Open
+                        ) {
+                            val now =
+                                SystemClock.elapsedRealtime()
+
+                            if (
+                                now - lastPartialAt >
+                                3000L
+                            ) {
+                                partialOpens = 0
+                            }
+
+                            lastPartialAt = now
+                            partialOpens++
+
+                            if (partialOpens >= 2) {
+                                openChatGPT()
+                            }
+                        }
+                    }
+
+                    override fun onResults(
+                        results: Bundle?
+                    ) {
+                        if (!isCurrent(session)) return
+
+                        val hypotheses = results
+                            ?.getStringArrayList(
+                                SpeechRecognizer
+                                    .RESULTS_RECOGNITION
+                            ).orEmpty()
+
+                        when (
+                            val command =
+                                JarvisCommands.parse(
+                                    hypotheses
+                                )
+                        ) {
+                            JarvisCommands.Command.Open -> {
+                                openChatGPT()
                             }
 
                             JarvisCommands.Command.Exit -> {
                                 speakAndStop()
                             }
 
-                            JarvisCommands.Command.Open -> {
-                                activateJarvis(session)
+                            is JarvisCommands.Command.Volume -> {
+                                adjustVolume(command)
+                                nextRecognition(
+                                    950L,
+                                    false
+                                )
                             }
 
                             null -> {
-                                publish(
-                                    "Esperando comando Jarvis."
+                                consecutiveErrors = 0
+                                nextRecognition(
+                                    850L,
+                                    false
                                 )
-                                failures = 0
-                                scheduleRestart(900)
                             }
                         }
                     }
 
-                    override fun onError(error: Int) {
+                    override fun onError(
+                        error: Int
+                    ) {
                         if (!isCurrent(session)) return
 
-                        failures++
-
-                        publish(
-                            "Reconocedor: error $error"
-                        )
+                        val normal =
+                            error ==
+                                SpeechRecognizer.ERROR_NO_MATCH ||
+                                error ==
+                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT
 
                         if (
                             mode == MODE_LOCAL &&
-                            (
-                                error ==
-                                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                                error ==
-                                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                                failures >= 3
-                            )
+                            !normal
                         ) {
                             mode = MODE_COMPATIBLE
-                            failures = 0
+                        }
 
-                            publish(
-                                "Cambiando al motor compatible."
+                        if (!normal) {
+                            report(
+                                "Reconocedor Android: " +
+                                    "error $error"
                             )
                         }
 
-                        if (failures >= 12) {
-                            mode = MODE_COMPATIBLE
-                            failures = 0
-
-                            publish(
-                                "Motor de voz temporalmente bloqueado."
-                            )
-
-                            scheduleRestart(20000)
-                            return
-                        }
-
-                        val delay = when (error) {
-                            SpeechRecognizer.ERROR_NO_MATCH,
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                                900L
-
-                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-                                2500L
-
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                                20000L
-
-                            else -> when {
-                                failures >= 8 -> 12000L
-                                failures >= 4 -> 6000L
-                                else -> 1800L
-                            }
-                        }
-
-                        scheduleRestart(delay)
+                        nextRecognition(
+                            if (normal) {
+                                800L
+                            } else {
+                                2400L
+                            },
+                            !normal
+                        )
                     }
 
                     override fun onEvent(
                         eventType: Int,
                         params: Bundle?
-                    ) {
-                    }
+                    ) = Unit
                 }
             )
 
@@ -839,35 +719,17 @@ class WashListenerService : Service() {
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                 )
-
                 putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE,
                     "es-PE"
                 )
-
-                putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE,
-                    "es-PE"
-                )
-
                 putExtra(
                     RecognizerIntent.EXTRA_PARTIAL_RESULTS,
                     true
                 )
-
                 putExtra(
                     RecognizerIntent.EXTRA_MAX_RESULTS,
                     5
-                )
-
-                putExtra(
-                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    1200L
-                )
-
-                putExtra(
-                    RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-                    900L
                 )
             }
 
@@ -875,123 +737,271 @@ class WashListenerService : Service() {
 
             handler.postDelayed(
                 watchdog,
-                25000
-            )
-        } catch (ex: Exception) {
-            publish(
-                "Error de reconocimiento: ${ex.message}"
+                28000L
             )
 
-            failures++
+        } catch (e: Exception) {
+            report(
+                "Excepción del reconocedor: " +
+                    "${e.message}"
+            )
 
-            if (mode == MODE_LOCAL) {
-                mode = MODE_COMPATIBLE
-            }
-
-            if (failures < 12) {
-                scheduleRestart(2500)
-            } else {
-                failures = 0
-                mode = MODE_COMPATIBLE
-                scheduleRestart(20000)
-            }
+            mode = MODE_COMPATIBLE
+            nextRecognition(3000L, true)
         }
     }
 
-    private fun activateJarvis(session: Int) {
-        if (!isCurrent(session)) return
-
-        publish(
-            "JARVIS detectado. Abriendo ChatGPT."
-        )
-
-        failures = 0
-        pausedForChat = true
-        partialCandidate = ""
-        partialConfirmations = 0
-
-        stopCurrentCapture()
-
-        handler.postDelayed(
-            {
-                if (
-                    active &&
-                    pausedForChat
-                ) {
-                    openChatGPT()
-                }
-            },
-            450
-        )
+    private fun isCurrent(
+        session: Int
+    ): Boolean {
+        return canListen() &&
+            session == generation
     }
 
     private fun adjustVolume(
         command: JarvisCommands.Command.Volume
     ) {
-        val maximum =
-            audioManager.getStreamMaxVolume(
+        val max = audio.getStreamMaxVolume(
+            AudioManager.STREAM_MUSIC
+        )
+
+        val current =
+            audio.getStreamVolume(
                 AudioManager.STREAM_MUSIC
             )
 
-        val currentLevel =
-            audioManager.getStreamVolume(
-                AudioManager.STREAM_MUSIC
-            )
-
-        val currentPercent =
-            if (maximum > 0) {
-                currentLevel * 100.0 / maximum
+        val fraction =
+            if (max > 0) {
+                current * 100.0 / max
             } else {
                 0.0
             }
 
-        val percent = when (command.kind) {
-            "up" ->
-                currentPercent + command.percent
-
-            "down" ->
-                currentPercent - command.percent
-
-            "set" ->
-                command.percent.toDouble()
-
-            "mute" ->
-                0.0
-
-            else ->
-                currentPercent
+        val target = when (
+            command.kind
+        ) {
+            "up" -> fraction + command.percent
+            "down" -> fraction - command.percent
+            "set" -> command.percent.toDouble()
+            "mute" -> 0.0
+            else -> fraction
         }.coerceIn(0.0, 100.0)
 
-        val level =
-            round(
-                percent * maximum / 100.0
-            ).toInt().coerceIn(0, maximum)
+        audio.setStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            (
+                target * max / 100.0
+            ).roundToInt().coerceIn(0, max),
+            0
+        )
+
+        report(
+            "Volumen multimedia " +
+                "${target.roundToInt()}%"
+        )
+    }
+
+    private fun selectedInput(): AudioDeviceInfo? {
+        return try {
+            audio.getDevices(
+                AudioManager.GET_DEVICES_INPUTS
+            ).firstOrNull {
+                it.id == inputId
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun startMeter() {
+        val source = selectedInput()
+
+        if (source == null) {
+            report(
+                "Micrófono elegido desconectado. " +
+                    "Actualiza lista de micrófonos"
+            )
+            stopListening("Prueba cancelada")
+            return
+        }
 
         try {
-            audioManager.setStreamVolume(
-                AudioManager.STREAM_MUSIC,
-                level,
-                0
+            val rate = 16000
+
+            val min = AudioRecord.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
             )
 
-            publish(
-                "Volumen multimedia: " +
-                    "${round(level * 100.0 / maximum.coerceAtLeast(1)).toInt()}%"
+            if (min <= 0) {
+                error("AudioRecord no disponible")
+            }
+
+            val rec = AudioRecord.Builder()
+                .setAudioSource(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(
+                            AudioFormat.ENCODING_PCM_16BIT
+                        )
+                        .setSampleRate(rate)
+                        .setChannelMask(
+                            AudioFormat.CHANNEL_IN_MONO
+                        )
+                        .build()
+                )
+                .setBufferSizeInBytes(
+                    maxOf(min * 2, 6400)
+                )
+                .build()
+
+            if (
+                rec.state !=
+                AudioRecord.STATE_INITIALIZED
+            ) {
+                rec.release()
+                error("No inicializó micrófono")
+            }
+
+            record = rec
+
+            if (!rec.setPreferredDevice(source)) {
+                report(
+                    "Android no aceptó " +
+                        "preferencia de micrófono"
+                )
+            }
+
+            rec.startRecording()
+
+            val session = generation
+
+            meterThread = Thread {
+                val buffer = ShortArray(800)
+                var lastTick = 0L
+
+                while (
+                    active &&
+                    monitoring &&
+                    session == generation &&
+                    !Thread.currentThread().isInterrupted
+                ) {
+                    val n = try {
+                        rec.read(
+                            buffer,
+                            0,
+                            buffer.size
+                        )
+                    } catch (_: Exception) {
+                        break
+                    }
+
+                    if (n <= 0) break
+
+                    val now =
+                        SystemClock.elapsedRealtime()
+
+                    if (
+                        now - lastTick <
+                        200L
+                    ) {
+                        continue
+                    }
+
+                    lastTick = now
+
+                    val peak = (
+                        0 until n
+                    ).maxOfOrNull {
+                        abs(
+                            buffer[it].toInt()
+                        )
+                    } ?: 0
+
+                    val level = (
+                        peak / 327.67
+                    ).roundToInt()
+                        .coerceIn(0, 100)
+
+                    val route = rec.routedDevice
+                        ?.productName
+                        ?.toString()
+                        ?: "Sin ruta confirmada"
+
+                    reportLevel(
+                        level,
+                        route
+                    )
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+        } catch (e: Exception) {
+            report(
+                "Prueba de micrófono falló: " +
+                    "${e.message}"
             )
-        } catch (ex: Exception) {
-            publish(
-                "No se pudo ajustar volumen: ${ex.message}"
+            stopListening(
+                "Prueba finalizada"
             )
         }
+    }
+
+    private fun openChatGPT() {
+
+        if (!active) return
+
+        pausedForChat = true
+
+        endCapture()
+
+        val accessible =
+            WashAccessibilityService
+                .requestOpenSdAndVoice()
+
+        if (!accessible) {
+            ChatOpener.open(this)
+
+            report(
+                "Accesibilidad desconectada: " +
+                    "ChatGPT abierto sin pulsar Atena"
+            )
+
+        } else {
+            report(
+                "Abriendo Atena; " +
+                    "micrófono JARVIS liberado"
+            )
+        }
+
+        stopForVoice()
+    }
+
+    private fun stopForVoice() {
+        if (
+            !active &&
+            recognizer == null &&
+            record == null
+        ) {
+            return
+        }
+
+        stopListening(
+            "JARVIS entregó micrófono a Atena"
+        )
     }
 
     private fun speakAndStop() {
         if (speakingExit) return
 
         speakingExit = true
+        endCapture()
         active = false
-
-        stopCurrentCapture()
 
         getSharedPreferences(
             "atena",
@@ -1005,8 +1015,11 @@ class WashListenerService : Service() {
 
         exitTts = TextToSpeech(
             applicationContext
-        ) { result ->
-            if (result == TextToSpeech.SUCCESS) {
+        ) { status ->
+            if (
+                status ==
+                TextToSpeech.SUCCESS
+            ) {
                 exitTts?.language =
                     Locale("es", "PE")
 
@@ -1019,351 +1032,62 @@ class WashListenerService : Service() {
             }
         }
 
-        publish(
-            "JARVIS apagándose."
-        )
-
         handler.postDelayed(
             {
-                exitTts?.stop()
                 exitTts?.shutdown()
                 exitTts = null
 
                 stopForeground(
                     STOP_FOREGROUND_REMOVE
                 )
-
                 stopSelf()
             },
-            2600
+            2400L
         )
     }
 
-    private fun isCurrent(session: Int): Boolean =
-        active &&
-        !pausedForChat &&
-        !monitoring &&
-        !speakingExit &&
-        session == generation
-
-    private fun scheduleRestart(
-        waitMillis: Long
+    private fun stopListening(
+        message: String
     ) {
-        stopCurrentCapture()
-        handler.removeCallbacks(restart)
-        handler.postDelayed(
-            restart,
-            waitMillis
-        )
-    }
-
-    private fun startMicrophoneTest() {
-        val target = selectedDevice()
-
-        if (target == null) {
-            publish(
-                "El micrófono seleccionado no está conectado."
-            )
-
-            notifyUser(
-                "Micrófono no disponible"
-            )
-            return
-        }
-
-        try {
-            setBluetoothRoute(target)
-
-            val sampleRate = 16000
-
-            val bufferSize =
-                AudioRecord.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT
-                )
-
-            if (bufferSize <= 0) {
-                error("Formato PCM no disponible")
-            }
-
-            val source =
-                if (
-                    target.type in listOf(
-                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                        AudioDeviceInfo.TYPE_BLE_HEADSET
-                    )
-                ) {
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION
-                } else {
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION
-                }
-
-            val record =
-                AudioRecord.Builder()
-                    .setAudioSource(source)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(
-                                AudioFormat.ENCODING_PCM_16BIT
-                            )
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(
-                                AudioFormat.CHANNEL_IN_MONO
-                            )
-                            .build()
-                    )
-                    .setBufferSizeInBytes(
-                        max(bufferSize * 2, 6400)
-                    )
-                    .build()
-
-            if (
-                record.state !=
-                AudioRecord.STATE_INITIALIZED
-            ) {
-                record.release()
-                error("No se pudo preparar AudioRecord")
-            }
-
-            audioRecord = record
-
-            if (!record.setPreferredDevice(target)) {
-                error(
-                    "Android rechazó el micrófono elegido"
-                )
-            }
-
-            record.startRecording()
-
-            if (
-                record.recordingState !=
-                AudioRecord.RECORDSTATE_RECORDING
-            ) {
-                error(
-                    "Android no inició la captura"
-                )
-            }
-
-            monitoring = true
-
-            val session = generation
-            val buffer = ByteArray(3200)
-            val started = SystemClock.elapsedRealtime()
-
-            monitorThread = Thread(
-                {
-                    var verified = false
-
-                    while (
-                        active &&
-                        monitoring &&
-                        session == generation &&
-                        !Thread.currentThread().isInterrupted
-                    ) {
-                        val count = try {
-                            record.read(
-                                buffer,
-                                0,
-                                buffer.size
-                            )
-                        } catch (_: Exception) {
-                            break
-                        }
-
-                        if (count <= 0) break
-
-                        val route = record.routedDevice
-
-                        if (
-                            route == null &&
-                            SystemClock.elapsedRealtime() -
-                                started > 3000
-                        ) {
-                            handler.post {
-                                if (session == generation) {
-                                    publish(
-                                        "No se confirmó la ruta del micrófono."
-                                    )
-                                }
-                            }
-                            break
-                        }
-
-                        if (route == null) continue
-
-                        if (route.id != target.id) {
-                            handler.post {
-                                if (session == generation) {
-                                    publish(
-                                        "Android usa ${route.productName} " +
-                                            "en lugar de ${target.productName}."
-                                    )
-                                }
-                            }
-                            break
-                        }
-
-                        if (!verified) {
-                            verified = true
-
-                            handler.post {
-                                if (session == generation) {
-                                    publish(
-                                        "CAPTURA CONFIRMADA: " +
-                                            "${route.productName}"
-                                    )
-
-                                    notifyUser(
-                                        "Probando micrófono: " +
-                                            "${route.productName}"
-                                    )
-                                }
-                            }
-                        }
-
-                        meter(
-                            SoundMeter.fromPcm16(
-                                buffer,
-                                count
-                            ),
-                            "Micrófono verificado: ${route.productName}"
-                        )
-                    }
-
-                    handler.post {
-                        if (
-                            session == generation &&
-                            active &&
-                            monitoring
-                        ) {
-                            stopCurrentCapture()
-
-                            publish(
-                                "La prueba de sonido terminó."
-                            )
-                        }
-                    }
-                },
-                "jarvis-meter"
-            ).apply {
-                isDaemon = true
-                start()
-            }
-        } catch (ex: Exception) {
-            stopCurrentCapture()
-
-            publish(
-                "Error de prueba: ${ex.message}"
-            )
-
-            notifyUser(
-                "Error en prueba de micrófono"
-            )
-        }
-    }
-
-    private fun openChatGPT() {
-        if (!active) return
-
-        pausedForChat = true
+        active = false
         monitoring = false
+        pausedForChat = false
 
-        stopCurrentCapture()
+        endCapture()
 
-        if (ChatOpener.intent(this) == null) {
-            publish(
-                "ChatGPT no está instalado o no se encuentra."
+        getSharedPreferences(
+            "atena",
+            MODE_PRIVATE
+        ).edit()
+            .putBoolean(
+                "wash_should_listen",
+                false
             )
+            .apply()
 
-            notifyUser(
-                "ChatGPT no disponible"
-            )
-            return
-        }
+        report(message)
 
-        val canNavigate =
-            WashAccessibilityService
-                .requestOpenSdAndVoice()
-
-        if (canNavigate) {
-            publish(
-                "JARVIS buscando SD y Voz."
-            )
-        } else {
-            val opened = ChatOpener.open(this)
-
-            publish(
-                if (opened) {
-                    "ChatGPT abierto. Activa Accesibilidad para SD y Voz."
-                } else {
-                    "Android no permitió abrir ChatGPT."
-                }
-            )
-        }
-
-        notifyUser(
-            "JARVIS → SD → Voz"
+        stopForeground(
+            STOP_FOREGROUND_REMOVE
         )
+        stopSelf()
     }
-
-    private fun stopCurrentCapture() {
-        generation++
-
-        handler.removeCallbacks(restart)
-        handler.removeCallbacks(watchdog)
-
-        recognizer?.let {
-            try {
-                it.cancel()
-            } catch (_: Exception) {
-            }
-
-            try {
-                it.destroy()
-            } catch (_: Exception) {
-            }
-        }
-
-        recognizer = null
-        monitoring = false
-
-        audioRecord?.let {
-            try {
-                it.stop()
-            } catch (_: Exception) {
-            }
-
-            try {
-                it.release()
-            } catch (_: Exception) {
-            }
-        }
-
-        audioRecord = null
-
-        monitorThread?.interrupt()
-        monitorThread = null
-
-        clearBluetoothRoute()
-    }
-
-    override fun onBind(
-        intent: Intent?
-    ): IBinder? = null
 
     override fun onDestroy() {
         active = false
+        endCapture()
 
-        stopCurrentCapture()
+        exitTts?.shutdown()
+        exitTts = null
 
         if (current.get() === this) {
             current.clear()
         }
 
-        exitTts?.shutdown()
-        exitTts = null
-
         super.onDestroy()
     }
+
+    override fun onBind(
+        intent: Intent?
+    ): IBinder? = null
 }
